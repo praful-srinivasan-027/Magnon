@@ -15,6 +15,7 @@ const LEASE_MS = 30_000;
 type ManagedAgent = {
   signal:AbortSignal;
   activity(message:string):void;
+  canParallelize?():boolean;
   approve(file:string, content:string | null):Promise<boolean>;
   confirmed(file:string, content:string | null):Promise<void>;
   acquiring:boolean;
@@ -31,7 +32,7 @@ const tools = [
 ];
 
 const managedTools = [
-  {name:"create_files",description:"Create 1–6 new text files. Each gets its own exclusive lock, missing-file check, approval and release. Stops on the first error. Never overwrites.",
+  {name:"create_files",description:"Create 1–6 independent new text files. Each gets its own exclusive lock, missing-file check, approval and release. If one fails, check completed paths before retrying. Never overwrites.",
     inputSchema:{type:"object",required:["files"],properties:{files:{type:"array",minItems:1,maxItems:6,
       items:{type:"object",required:["path","content"],properties:{path:{type:"string"},content:{type:"string"}}}}}}},
   {name:"acquire_file_lock",description:"Lock one existing path. Set read=true to also receive the latest content and lease in this call.",
@@ -313,7 +314,21 @@ export class WriteBroker {
     } finally { await this.drop(file,lease,uncertain); }
   }
 
-  // Bundle the model request only. Never hold one path while waiting for the next.
+  private async createOne(owner:string, managed:ManagedAgent, file:string, content:string, signal:AbortSignal) {
+    const lease = await this.acquire(owner,file,signal,()=>managed.activity("Queued behind another writer for "+file));
+    lease.busy = true;
+    try {
+      await this.locks.validate(lease.lock);
+      const latest = await this.readLease(file,lease,managed);
+      if (latest.content !== null) throw new Error("File already exists. Lock and read it before editing.");
+      lease.staged = content;
+    } catch (error) {
+      await this.drop(file,lease);
+      throw error;
+    }
+    await this.finish(file,lease,signal,managed);
+  }
+
   private async createFiles(owner:string, managed:ManagedAgent, files:unknown, signal:AbortSignal) {
     if (!Array.isArray(files) || !files.length || files.length>6) throw new Error("Supply 1–6 new text files.");
     const seen = new Set<string>();
@@ -322,31 +337,35 @@ export class WriteBroker {
         throw new Error("Unsupported new file. Supply a shared relative path and text.");
       const key = item.path.normalize().toLowerCase();
       if (seen.has(key)) throw new Error("Duplicate file: "+item.path);
+      if ([...seen].some(other=>key.startsWith(other+"/") || other.startsWith(key+"/")))
+        throw new Error("A file cannot also be a directory: "+item.path);
       seen.add(key);
       snapshot(item.content);
     }
-    const saved:string[] = [];
-    for (const {path:file,content} of files) {
-      signal.throwIfAborted();
+    // Each worker releases its own lock before requesting another. On failure
+    // stop dispatching, then account for all commits already in flight.
+    const saved:string[] = [], failed:string[] = [];
+    let next = 0;
+    const runOne = async () => {
+      const index = next++;
+      const {path:file,content} = files[index];
       try {
-        managed.activity("Creating "+file+" · "+(saved.length+1)+"/"+files.length);
-        const lease = await this.acquire(owner,file,signal,()=>managed.activity("Queued behind another writer for "+file));
-        lease.busy = true;
-        try {
-          await this.locks.validate(lease.lock);
-          const latest = await this.readLease(file,lease,managed);
-          if (latest.content !== null) throw new Error("File already exists. Lock and read it before editing.");
-          lease.staged = content;
-        } catch (error) {
-          await this.drop(file,lease);
-          throw error;
-        }
-        await this.finish(file,lease,signal,managed);
+        signal.throwIfAborted();
+        managed.activity("Creating "+file+" · "+(index+1)+"/"+files.length);
+        await this.createOne(owner,managed,file,content,signal);
         saved.push(file);
       } catch (error) {
-        throw new Error("Completed "+JSON.stringify(saved)+". Stopped at "+file+". "+(error instanceof Error ? error.message : "Creation failed."));
+        failed.push(file+". "+(error instanceof Error ? error.message : "Creation failed."));
       }
-    }
+    };
+    const pending = () => next<files.length && !failed.length && !signal.aborted;
+    // The first approval can grant permission for all remaining files.
+    while (pending() && !managed.draft && !managed.canParallelize?.()) await runOne();
+    if (pending()) await Promise.all(Array.from({length:Math.min(3,files.length-next)},async()=>{
+      while (pending()) await runOne();
+    }));
+    signal.throwIfAborted();
+    if (failed.length) throw new Error("Completed "+JSON.stringify(saved)+". Failed: "+failed.join(" | "));
     return JSON.stringify({[managed.draft?"drafted":"synced"]:saved});
   }
 

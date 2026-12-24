@@ -45,6 +45,7 @@ export class GroupSync {
   private readonly controller = new AbortController();
   private readonly incoming = new Map<string,Transfer>();
   private readonly waiters = new Map<string,Waiter>();
+  private preferredReplica?:string;
   private readonly heads = new Map<string,Head>();
   private readonly operations = new Map<string,Promise<unknown>>();
   private readonly unavailable = new Map<string,string>();
@@ -145,6 +146,13 @@ export class GroupSync {
   }
 
   changed():void {
+    // A departed peer can no longer acknowledge a transfer. Let its callers
+    // try the next member immediately instead of waiting for the network timer.
+    const online = new Set(this.io.peers());
+    if (this.preferredReplica && !online.has(this.preferredReplica)) this.preferredReplica = undefined;
+    for (const waiter of this.waiters.values()) {
+      if (!online.has(waiter.peer)) waiter.reject(new Error("Transfer peer left the room."));
+    }
     this.dirty = true;
     if (this.fetching || this.declined || this.signal.aborted) return;
     this.fetching = true;
@@ -289,18 +297,26 @@ export class GroupSync {
       combined.throwIfAborted();
       const previous = await this.authoritative(lock.path,combined);
       if ((previous?.version ?? "missing") !== base) throw new Error("Stale edit. Read " + lock.path + " again.");
-      const peers = this.io.peers();
+      const peers = this.io.peers().slice();
+      const preferred = this.preferredReplica;
+      if (preferred && peers.includes(preferred)) {
+        peers.splice(peers.indexOf(preferred),1);
+        peers.unshift(preferred);
+      }
       if (!peers.length) throw new Error("Connect another room member to confirm the write.");
       await this.store(next);
       const descriptor = {path:lock.path,version:next.version,requestId:lock.requestId,fence:lock.fencingToken};
       let replicated = false;
       for (const peer of peers) {
         combined.throwIfAborted();
+        if (!this.io.peers().includes(peer)) continue;
         const id = randomUUID();
         try {
           const received = this.wait(id,peer,combined,30000);
-          this.transfer(peer,id,"stage",lock.path,next,descriptor);
+          try { this.transfer(peer,id,"stage",lock.path,next,descriptor); }
+          catch { this.waiters.get(id)?.reject(new Error("Could not send file.")); }
           await received;
+          this.preferredReplica = peer;
           replicated = true;
           break;
         } catch { combined.throwIfAborted(); }
@@ -348,10 +364,12 @@ export class GroupSync {
     const peers = [...new Set([head.source,head.replica,...online])].filter((peer):peer is string => !!peer && online.includes(peer));
     for (const peer of peers) {
       this.signal.throwIfAborted();
+      if (!this.io.peers().includes(peer)) continue;
       const id = randomUUID();
       try {
         const received = this.wait(id,peer,this.signal,25000);
-        this.io.send(peer,{type:"group.file.get",id,path:head.path,version:head.version,proposal});
+        try { this.io.send(peer,{type:"group.file.get",id,path:head.path,version:head.version,proposal}); }
+        catch { this.waiters.get(id)?.reject(new Error("Could not request file.")); }
         const value = await received;
         if (value.version === head.version) return value;
       } catch { /* Try another device with the same committed version. */ }

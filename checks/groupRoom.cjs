@@ -33,12 +33,15 @@ Module._load = original;
 const base = process.env.GROUP_TEST_URL ?? "http://127.0.0.1:8876";
 const wsBase = base.replace(/^http/,"ws");
 const fullRoom = process.env.GROUP_TEST_ALL_BROWSER === "1";
+const benchmark = process.env.GROUP_TEST_PERF === "1";
+let latency = 0;
 const deadline = AbortSignal.timeout(fullRoom ? 140000 : 90000);
 const endpoints = new Map(), raw = [];
 let root, server, browser, wss, failure;
 const shimKey = randomUUID();
 const testIP = "127." + [...Buffer.from(shimKey.replaceAll("-","").slice(0,6),"hex")].join(".");
 async function request(uri,body,status=200) {
+  if (latency) await delay(latency);
   const response = await fetch(base+uri,{method:"POST",headers:{"content-type":"application/json",...(base.startsWith("http://127.0.0.1:") ? {"CF-Connecting-IP":testIP} : {})},body:JSON.stringify(body),signal:deadline});
   const data = await response.json();
   assert.equal(response.status,status,JSON.stringify(data));
@@ -148,6 +151,7 @@ async function main(){
           else peer.sync.stop();
         }
         if(message.type==="group.board" || message.type==="group.locks") (peer.events??=[]).push(message.type);
+        if(message.type==="group.locks") peer.locks.lockEvent(message.locks);
         if(message.type==="group.changed") await peer.sync.receive({type:"group.changed",revision:message.revision},"");
         if(message.type==="group.data") {
           if(message.message.type.startsWith("chat.")) peer.chat.push(message);
@@ -167,6 +171,29 @@ async function main(){
   bob.sendData({type:"chat.part",roomId:room.roomId,test:"room message"});
   await wait(()=>alice.chat.length && carol.chat.length,"group chat delivery");
   assert.equal(carol.chat[0].sender,bob.localPeerId);
+
+  if (benchmark) {
+    assert(base.startsWith("http://127.0.0.1:"),"Use a local test coordinator.");
+    await context.run(alice,()=>alice.broker.start([]));
+    const edits=alice.broker.beginManaged("performance",{
+      activity(){},approve:async()=>true,confirmed:async()=>{},canParallelize:()=>true
+    },deadline);
+    const timings=[];
+    try {
+      latency=40;
+      for (let run=0;run<3;run++) {
+        const files=Array.from({length:6},(_,i)=>({path:"part-"+run+"-"+i+".ts",content:"export const n = "+i+";\n"}));
+        const start=performance.now();
+        await context.run(alice,()=>edits.invoke("create_files",{files}));
+        timings.push(Math.round(performance.now()-start));
+        await wait(async()=> (await Promise.all(peers.flatMap(peer=>files.map(async file=>
+          (await read(peer,file.path))===file.content)))).every(Boolean),"all six files on all three clients");
+        assert.equal((await alice.locks.list()).length,0);
+      }
+      console.log("Six new files with 40 ms added per coordinator request, milliseconds:",timings);
+    } finally { latency=0; await edits.close(); }
+    return;
+  }
 
   if (process.env.GROUP_TEST_PROJECT==="1") {
     await projectsTest({room,alice,bob,carol,read});
@@ -189,6 +216,27 @@ async function main(){
   await context.run(bob,()=>bob.broker.edit("bob-agent","shared.ts",snapshot(huge).version,huge+"second",deadline));
   await wait(async()=> (await Promise.all(peers.map(peer=>read(peer,"shared.ts")))).every(value=>value===huge+"second"),"all copies of the queued writer's commit");
 
+  // Disconnect the first replica as the stage starts. The writer should use
+  // the other live client without waiting out the 30-second transfer timer.
+  const send = alice.sendData;
+  const attempts = [];
+  alice.sendData = (message,recipient)=>{
+    if (message.mode==="stage" && message.path==="failover.ts" && message.index===0) {
+      attempts.push(recipient);
+      if (attempts.length===1) {
+        peers.find(peer=>peer.localPeerId===recipient).socket.send(JSON.stringify({type:"test.offline"}));
+        return;
+      }
+    }
+    send(message,recipient);
+  };
+  try {
+    await context.run(alice,()=>alice.broker.edit("failover","failover.ts","missing","confirmed",AbortSignal.timeout(12000)));
+  } finally { alice.sendData=send; }
+  assert.equal(new Set(attempts).size,2);
+  await wait(async()=>peers.every(peer=>peer.sync.ready && peer.state.peers.length===2) &&
+    (await Promise.all(peers.map(peer=>read(peer,"failover.ts")))).every(value=>value==="confirmed"),"replica failover and catch-up");
+
   carol.socket.send(JSON.stringify({type:"test.offline"}));
   await wait(()=>alice.state.peers.length===1,"Carol disconnects");
   await context.run(alice,()=>alice.broker.edit("alice-agent","shared.ts",snapshot(huge+"second").version,"third",deadline));
@@ -197,7 +245,7 @@ async function main(){
 
   await context.run(alice,()=>alice.broker.start([]));
   const edits = alice.broker.beginManaged("managed-codex",{
-    activity(){},approve:async()=>true,confirmed:async()=>{}
+    activity(){},approve:async()=>true,confirmed:async()=>{},canParallelize:()=>true
   },deadline);
   const tool = async (name,args) => {
     const response = await fetch(edits.url,{method:"POST", headers:{"content-type":"application/json"},
@@ -216,7 +264,14 @@ async function main(){
     assert.equal((await tool("release_file_lock",lock)).isError,undefined);
     await wait(async()=> (await Promise.all(peers.map(peer=>read(peer,"shared.ts")))).every(value=>value==="brokered"),"brokered edit");
     const batch=[{path:"src/a.ts",content:"first"},{path:"src/b.ts",content:"second"}];
-    assert.equal((await tool("create_files",{files:batch})).isError,undefined);
+    const heldFirst = await bob.locks.acquire(batch[0].path,deadline);
+    const creating = tool("create_files",{files:batch});
+    await wait(()=>alice.queued.includes(batch[0].path),"first new path queued");
+    await wait(async()=>await read(alice,batch[1].path)==="second","independent path synced while first is queued",10000);
+    assert.equal(await read(alice,batch[0].path),null);
+    await bob.locks.release(heldFirst);
+    assert.equal((await creating).isError,undefined);
+    await wait(async()=> (await Promise.all(peers.map(peer=>read(peer,"src/a.ts")))).every(value=>value==="first"),"queued file sync");
     await wait(async()=> (await Promise.all(peers.map(peer=>read(peer,"src/b.ts")))).every(value=>value==="second"),"batch sync");
     assert.equal((await tool("create_files",{files:[{path:"src/b.ts",content:"bad"}]})).isError,true);
     const opened=JSON.parse((await tool("acquire_file_lock",{path:"src/b.ts",read:true})).content[0].text);
@@ -295,7 +350,8 @@ async function projectsTest({room,alice,bob,carol,read}) {
     const peer=context.getStore();
     const file=peer===bob?"shared.ts":"helper.ts";
     const value=peer===bob?"from Bob":"from Alice";
-    const answer=input.includes('"lockedPath":"'+file+'"')
+    const answer=peer===alice ? {changes:[{path:file,content:value},{path:"additional.ts",content:"second draft"}],summary:"Drafted two files",done:true}
+      : input.includes('"lockedPath":"'+file+'"')
       ? {changes:[{path:file,content:value}],summary:"Drafted "+file,done:true}
       : {lock:file};
     if(answer.changes) {
@@ -329,7 +385,7 @@ async function projectsTest({room,alice,bob,carol,read}) {
   const checkpoint=await context.run(alice,()=>a.checkpoint("Review and resume"));
   checkpoint.project.notes.push("Handoff: test the recovered app");
   assert.equal(checkpoint.files.get("shared.ts").content,"from Bob");
-  assert.equal(checkpoint.drafts.size,1);
+  assert.equal(checkpoint.drafts.size,2);
   const id=await git.save(dest,undefined,checkpoint,deadline);
   await context.run(bob,()=>bob.broker.edit("change","shared.ts",snapshot("from Bob").version,"newer",deadline));
   await wait(()=>carol.sync.projectSync.issues.length,"local conflict");
@@ -361,7 +417,8 @@ async function projectsTest({room,alice,bob,carol,read}) {
   assert.equal(state.tasks[1].state,"review");
   assert.equal(state.tasks[2].assignee,"");
   assert.ok(state.notes.includes("Handoff: test the recovered app"));
-  assert.equal((await project(fresh).edits(state.tasks[1]))[0].content,"from Alice");
+  const recovered = await project(fresh).edits(state.tasks[1]);
+  assert.deepEqual(Object.fromEntries(recovered.map(edit=>[edit.path,edit.content])),{"helper.ts":"from Alice","additional.ts":"second draft"});
   console.log("PASS: two parallel simulated models over real WebRTC, assignments, stale claims, lock events, remote review, repair with backup, rollback, Git recovery to a new empty folder and room including pending drafts and handoffs.");
 }
 main().catch(error=>{console.error(error);process.exitCode=1}).finally(async()=>{

@@ -9,7 +9,11 @@ export interface FileLock {
 }
 
 type Backend = (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
-type Pending = { path: string; requestId: string; ownerId: string };
+type Pending = {
+  request:{path:string; requestId:string; ownerId:string};
+  notified:boolean;
+  wake?:()=>void;
+};
 function valid(value: unknown): value is FileLock {
   const v = value as Partial<FileLock> | null;
   return !!v && typeof v.path === "string" && typeof v.requestId === "string" &&
@@ -23,6 +27,7 @@ export class FileLockManager {
   private readonly timer = setInterval(() => this.tick(), 3000);
   private backend?: Backend;
   private generation = 0;
+  private hasLockEvents = false;
 
   constructor(private localPeerId: string) {}
 
@@ -40,12 +45,42 @@ export class FileLockManager {
 
   private reset(): void {
     this.generation++;
-    for (const request of this.pending.values()) {
-      void this.backend?.({ ...request, action: "cancel" }).catch(() => {});
+    this.hasLockEvents = false;
+    for (const pending of this.pending.values()) {
+      pending.wake?.();
+      void this.backend?.({ ...pending.request, action: "cancel" }).catch(() => {});
     }
     this.pending.clear();
     // On uncertain disconnect, let outstanding grants expire instead of handing off early.
     this.owned.clear();
+  }
+
+  // The room notification only wakes a waiter. The authenticated poll below
+  // must still confirm its request ID and return a live fencing token.
+  lockEvent(locks:unknown):void {
+    this.hasLockEvents = Array.isArray(locks);
+    if (!Array.isArray(locks) || !this.pending.size) return;
+    const mine = new Set(locks.filter(lock=>lock?.ownerId===this.localPeerId).map(lock=>lock.path));
+    for (const pending of this.pending.values()) {
+      if (!mine.has(pending.request.path.normalize().toLowerCase())) continue;
+      pending.notified = true;
+      pending.wake?.();
+    }
+  }
+
+  private async waitForGrant(pending:Pending,signal:AbortSignal,delay:number) {
+    if (pending.notified || signal.aborted) return;
+    await new Promise<void>(resolve=>{
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort",done);
+        pending.wake = undefined;
+        resolve();
+      };
+      const timer = setTimeout(done,delay);
+      pending.wake = done;
+      signal.addEventListener("abort",done,{once:true});
+    });
   }
 
   dispose(): void {
@@ -90,15 +125,17 @@ export class FileLockManager {
     const backend = this.backend;
     if (!backend || this.pending.has(file) || this.owned.has(file)) throw new Error("File is busy or disconnected.");
     const request = { path: file, requestId: randomUUID(), ownerId: this.localPeerId };
-    this.pending.set(file, request);
+    const pending:Pending = {request,notified:false};
+    this.pending.set(file,pending);
     const deadline = Date.now() + 105_000;
     let action = "acquire";
     try {
       while (Date.now() < deadline) {
         signal.throwIfAborted();
-        if (this.pending.get(file) !== request) throw new Error("Room changed.");
+        if (this.pending.get(file) !== pending) throw new Error("Room changed.");
+        pending.notified = false;
         const response = await backend({ ...request, action });
-        if (this.pending.get(file) !== request) throw new Error("Room changed.");
+        if (this.pending.get(file) !== pending) throw new Error("Room changed.");
         const lock = response.lock;
         if (response.status === "acquired" && valid(lock) && lock.ownerId === request.ownerId &&
             lock.path === file && lock.requestId === request.requestId && lock.expiresAt > Date.now()) {
@@ -112,14 +149,15 @@ export class FileLockManager {
         if (response.status === "waiting" && action === "acquire") onWait?.();
         // The previous grant can still be expiring following an uncertain handoff.
         action = response.status === "waiting" ? "poll" : "acquire";
-        await new Promise(resolve => setTimeout(resolve, 650));
+        const fallback = this.hasLockEvents && action==="poll" ? 3000 : 650;
+        await this.waitForGrant(pending,signal,Math.min(fallback,deadline-Date.now()));
       }
       throw new Error("Timed out waiting for the other writer.");
     } catch (error) {
       void backend({ ...request, action: "cancel" }).catch(() => {});
       throw error;
     } finally {
-      if (this.pending.get(file) === request) this.pending.delete(file);
+      if (this.pending.get(file) === pending) this.pending.delete(file);
     }
   }
 

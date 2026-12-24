@@ -46,7 +46,7 @@ Managed Codex, Claude Code and Gemini CLI adapters require macOS. Antigravity CL
 
 **Quick Codex** defaults to low reasoning effort when you select a Codex model that lists support for it. For harder tasks, turn off `agentCollab.quickCodex` in VS Code settings. Automatic uses the CLI default. Room chat shows the last reported activity, including lock waits, approvals and peer confirmation.
 
-Managed Codex can create up to six files per request. The broker locks each path separately and stops if a file already exists or you decline an edit. Earlier confirmed files stay saved. Existing files support targeted replacements against the latest locked copy.
+Managed agents can request up to six new files together. After you select **Allow managed edits this session**, up to three independent files can sync at once. Drafts also use parallel creation. Individual approvals stay sequential. The broker locks each path separately and never creates over an existing file. If a file fails, the broker stops starting new files and reports which ones finished, including any already in progress. Managed Codex can also send targeted replacements against the latest locked copy.
 
 Room chat supports up to four files per turn. Attach PDF, DOCX and supported text files. PNG, JPEG and WebP images up to 5 MiB require Codex CLI. Codex gets the original document and extracted text when available. Other providers read text in sections of 16,000 characters. Scans may need OCR. Attachment names and agent responses are shared. Avoid confidential material.
 

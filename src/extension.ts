@@ -196,7 +196,10 @@ export function activate(context: vscode.ExtensionContext): void {
       if (state.status !== "connected" || (!state.group && senderId !== state.remotePeerId)) return;
       if (!senderId && (message.type === "group.board" || message.type === "group.locks")) {
         if (message.type==="group.board") project?.refresh("board");
-        else project?.lockEvent(message);
+        else {
+          locks.lockEvent(message.locks);
+          project?.lockEvent(message);
+        }
         return;
       }
       if (typeof message.type === "string" && message.type.startsWith("chat.")) chat?.receive(message,senderId);

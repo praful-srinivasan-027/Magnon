@@ -26,6 +26,10 @@ async function main() {
   try {
     assert.equal(worker.port,8876);
     assert.equal((await (await worker.fetch("/health")).json()).projects,true);
+    if (process.env.GROUP_TEST_PERF==="1") {
+      await run("groupRoom");
+      return;
+    }
     await run("groupRoom",{GROUP_TEST_PROJECT:"1"});
     await run("groupRoom",{GROUP_TEST_ALL_BROWSER:"1"});
     await run("groupCapacity");
