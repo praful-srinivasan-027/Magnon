@@ -197,7 +197,7 @@
     "@types/node": "^20.17.0",
     "@types/vscode": "^1.85.0",
     "typescript": "^5.7.2",
-    "wrangler": "^4.170.0",
+    "wrangler": "^4.176.1",
     "ws": "^8.23.0"
   },
   "overrides": {
