@@ -194,7 +194,7 @@
     "unpdf": "3.1.0"
   },
   "devDependencies": {
-    "@types/node": "^20.17.0",
+    "@types/node": "^26.6.12",
     "@types/vscode": "^1.85.0",
     "typescript": "^5.7.2",
     "wrangler": "^4.170.0",
