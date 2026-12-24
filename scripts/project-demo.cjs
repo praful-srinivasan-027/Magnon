@@ -42,7 +42,8 @@ async function main(){
         await fs.writeFile(path.join(folder,"server.js"),"require('node:http').createServer((req,res)=>res.end('Hello from the room')).listen(Number(process.argv[3]),'localhost');\n");
       }
       execFileSync(code,["--user-data-dir="+profile,"--extensions-dir="+path.join(profile,"extensions"),
-        ...(smoke ? ["--extensionTestsPath="+path.join(root,"checks/demoHost.cjs"),"--disable-workspace-trust"] : []),
+        "--disable-workspace-trust",
+        ...(smoke ? ["--extensionTestsPath="+path.join(root,"checks/demoHost.cjs")] : []),
         "--extensionDevelopmentPath="+root,"--skip-welcome","--skip-release-notes",folder],{stdio:"inherit"});
       if(smoke) {
         const marker=path.join(profile,"test-passed");
