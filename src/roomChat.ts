@@ -208,9 +208,15 @@ export class RoomChat implements vscode.WebviewViewProvider {
     this.active.set(key,(this.active.get(key) ?? 0)+1);
     turns.push(turn);
     this.publish(key,turn);
-    const changed = () => {
+    let lastShared = 0;
+    const changed = (timerOnly=false) => {
       turn.revision = (turn.revision ?? 0) + 1;
-      this.publish(key,turn);
+      // Send real activity immediately. A ticking timer alone doesn't need
+      // to retransmit the prompt and recent history every five seconds.
+      if (!timerOnly || Date.now()-lastShared>=30000) {
+        this.publish(key,turn);
+        lastShared = Date.now();
+      }
       this.refresh();
     };
     if (turns.length>40) turns.shift();
@@ -223,10 +229,11 @@ export class RoomChat implements vscode.WebviewViewProvider {
         text, history, selection, attachments,draft:team?.draft,
         model:name=>{turn.model=name;changed();},
         activity:message=>{
-          if (/elapsed/.test(message) && /elapsed/.test(turn.steps.at(-1) ?? "")) turn.steps.pop();
+          const timer = /^(Last update \d+s ago|Planning batch \d+ · \d+s elapsed)/;
+          if (timer.test(turn.steps.at(-1) ?? "")) turn.steps.pop();
           turn.steps.push(message.slice(0,800));
           if(turn.steps.length>60) turn.steps.shift();
-          changed();
+          changed(timer.test(message));
         },
         reply:message=>{turn.reply=message;changed();}
       });

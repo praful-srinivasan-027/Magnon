@@ -127,7 +127,14 @@ export async function runManaged(sync: WorkspaceSync, broker: WriteBroker | unde
     const sub = token.onCancellationRequested(stop);
     broker.signal.addEventListener("abort",stop,{once:true});
     const id = randomUUID(), tag = modelName + " " + id.slice(0,8);
-    const report = (message:string) => { chat?.activity(message); progress.report({message}); log.appendLine("[" + tag + "] " + message); };
+    let lastEvent = "", lastEventAt = Date.now();
+    const report = (message:string) => {
+      lastEvent = message;
+      lastEventAt = Date.now();
+      chat?.activity(message);
+      progress.report({message});
+      log.appendLine("[" + tag + "] " + message);
+    };
     const check = () => { broker.signal.throwIfAborted(); cancel.signal.throwIfAborted(); if (!sync.ready) throw new Error("Room unavailable."); };
     if (!chat) log.show(true);
     report("Started in " + (vscode.workspace.name ?? "shared workspace"));
@@ -140,6 +147,7 @@ export async function runManaged(sync: WorkspaceSync, broker: WriteBroker | unde
       approve:async (file,content) => {
         if (draft) return true;
         if (content !== null && grants.has(broker)) return true;
+        report("Waiting for your approval · "+file);
         const answer = await vscode.window.showInformationMessage(
           content === null ? "Delete " + file + " from the room?" : "Apply and sync " + file + "?",
           {modal:true},"Apply and sync",...(content === null ? [] : ["Allow managed edits this session"]));
@@ -155,6 +163,11 @@ export async function runManaged(sync: WorkspaceSync, broker: WriteBroker | unde
 
     try {
       check();
+      report("Checking room handoffs");
+      const memory = broker.memory("handoff").catch(() => undefined);
+      const quickModel = provider.codex && modelId && vscode.workspace.getConfiguration?.("agentCollab").get("quickCodex",true)
+        ? codexModels(provider.codex).then(models=>models.some(m=>m.id===modelId && m.supportsLow)).catch(()=>false)
+        : Promise.resolve(false);
       for (const attachment of attachments) {
         if (attachment.extension !== ".pdf" || !attachment.document) continue;
         report("Reading PDF · " + attachment.name);
@@ -168,18 +181,19 @@ export async function runManaged(sync: WorkspaceSync, broker: WriteBroker | unde
           throw new Error("No readable text in " + attachment.name + ". Select Codex to try the original PDF.");
         }
       }
-      report("Checking room handoffs");
-      const handoffs = await broker.memory("handoff").catch(() => {report("Room memory unavailable"); return "";});
+      const [notes,quick] = await Promise.all([memory,quickModel]);
+      if (notes===undefined) report("Room memory unavailable");
+      const handoffs = notes ?? "";
       if (sync.groupRoom && !provider.codex) editSession = roomEdits();
       const leaseInstructions = editSession
         ? "\nFor edits in this room, first issue {\"lock\":\"relative/path\"}. Wait for the locked source before composing the edit. Return one change for the locked path. To release without saving, issue {\"unlock\":true}. Never acquire more than one file at a time."
         : "";
-      let files = view.list();
+      let files = provider.codex ? [] : view.list();
       let feedback = "";
       const documentOffsets = new Map(attachments.filter(a=>a.text).map(a=>[a.name,0]));
       for (let turn = 0; turn < 48; turn++) {
         check();
-        const input = rules + (draft ? "\nEdits are isolated in a draft until human review. No files have been published." : "") + leaseInstructions + "\n" + JSON.stringify({task,attachments:attachments.filter(a=>a.text).map(a=>{
+        const input = provider.codex ? "" : rules + (draft ? "\nEdits are isolated in a draft until human review. No files have been published." : "") + leaseInstructions + "\n" + JSON.stringify({task,attachments:attachments.filter(a=>a.text).map(a=>{
           const offset = documentOffsets.get(a.name) ?? 0;
           const text = a.text!;
           const end = Math.min(offset + 16000,text.length);
@@ -190,11 +204,14 @@ export async function runManaged(sync: WorkspaceSync, broker: WriteBroker | unde
         const started = Date.now();
         const phase = "Planning batch " + (turn+1);
         let received = 0, lastLog = 0;
-        report(phase + " · waiting for " + modelName + (read.size ? " · " + read.size + " files in context" : ""));
+        report(phase + " · " + modelName + (read.size ? " · " + read.size + " files in context" : ""));
         const activity = (bytes:number) => { received = bytes; };
         const heartbeat = setInterval(() => {
           const seconds = Math.floor((Date.now() - started) / 1000);
-          const message = phase + " · " + seconds + "s elapsed" + (received ? " · receiving response" : " · waiting for model");
+          const since = Math.floor((Date.now()-lastEventAt)/1000);
+          const message = provider.codex
+            ? "Last update "+since+"s ago · "+lastEvent.slice(0,200)+" · "+seconds+"s elapsed"
+            : phase + " · " + seconds + "s elapsed" + (received ? " · receiving response" : " · waiting for model");
           chat?.activity(message);
           progress.report({message});
           if (seconds - lastLog >= 30) { log.appendLine("[" + tag + "] " + message); lastLog = seconds; }
@@ -202,9 +219,8 @@ export async function runManaged(sync: WorkspaceSync, broker: WriteBroker | unde
         let response: string;
         try {
           if (provider.codex) {
-            report("Running Codex in a temporary workspace");
             const result = await runNativeCodex(provider.codex,view,task,chat?.history ?? [],handoffs,
-              attachments,modelId,cancel.signal,report,sync.groupRoom ? roomEdits : undefined,!!draft);
+              attachments,modelId,cancel.signal,report,sync.groupRoom ? roomEdits : undefined,!!draft,quick);
             for (const change of result.changes) {
               const base = result.bases.get(change.path);
               if (base) read.set(change.path,base);

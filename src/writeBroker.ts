@@ -9,7 +9,7 @@ import { WorkspaceSync, validPath, snapshot } from "./workspaceSync";
 
 type Lease = {
   owner: string; token: string; lock: FileLock; expires: number;
-  base?: string; staged?: string | null; busy: boolean;
+  base?: string; source?: string | null; staged?: string | null; busy: boolean;
 };
 const LEASE_MS = 30_000;
 type ManagedAgent = {
@@ -21,12 +21,34 @@ type ManagedAgent = {
   draft?:Draft;
   label?:string;
 };
+const readTool = { name: "read_locked_file", description: "Read the latest file after acquiring its lock.", inputSchema: { type: "object", properties: { path: { type: "string" }, lease: { type: "string" } }, required: ["path", "lease"] } };
+const releaseTool = { name: "release_file_lock", description: "Release the lock. If a change is staged, save it first and wait for confirmation.", inputSchema: { type: "object", properties: { path: { type: "string" }, lease: { type: "string" } }, required: ["path", "lease"] } };
 const tools = [
   { name: "acquire_file_lock", description: "Wait for exclusive access before editing. Read the file after acquiring.", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
-  { name: "read_locked_file", description: "Read the latest file after acquiring its lock.", inputSchema: { type: "object", properties: { path: { type: "string" }, lease: { type: "string" } }, required: ["path", "lease"] } },
+  readTool,
   { name: "write_locked_file", description: "Stage UTF-8 content after a locked read. Call release_file_lock to publish and confirm.", inputSchema: { type: "object", properties: { path: { type: "string" }, lease: { type: "string" }, content: { type: ["string","null"], description:"Supply null to delete a file the user asked to remove." } }, required: ["path", "lease", "content"] } },
-  { name: "release_file_lock", description: "Sync, wait for the peer to acknowledge, and release the file lock.", inputSchema: { type: "object", properties: { path: { type: "string" }, lease: { type: "string" } }, required: ["path", "lease"] } }
+  releaseTool
 ];
+
+const managedTools = [
+  {name:"create_files",description:"Create 1–6 new text files. Each gets its own exclusive lock, missing-file check, approval and release. Stops on the first error. Never overwrites.",
+    inputSchema:{type:"object",required:["files"],properties:{files:{type:"array",minItems:1,maxItems:6,
+      items:{type:"object",required:["path","content"],properties:{path:{type:"string"},content:{type:"string"}}}}}}},
+  {name:"acquire_file_lock",description:"Lock one existing path. Set read=true to also receive the latest content and lease in this call.",
+    inputSchema:{type:"object",required:["path"],properties:{path:{type:"string"},read:{type:"boolean"}}}},
+  readTool,
+  {name:"write_locked_file",description:"After a locked read, supply full content or a unique exact find string and its replacement in content. Set release=true to save and unlock now. Null content deletes the file.",
+    inputSchema:{type:"object",required:["path","lease","content"],properties:{path:{type:"string"},lease:{type:"string"},
+      content:{type:["string","null"]},find:{type:"string"},release:{type:"boolean"}}}},
+  releaseTool
+];
+
+function replaceOnce(source:string|null|undefined, find:unknown, content:string|null):string {
+  if (!source || typeof find !== "string" || !find || content === null) throw new Error("Supply an exact nonempty find string and replacement.");
+  const at = source.indexOf(find);
+  if (at < 0 || at !== source.lastIndexOf(find)) throw new Error("Find must match exactly once. Retry with more context or supply full content.");
+  return source.slice(0,at) + content + source.slice(at+find.length);
+}
 
 /** Local MCP endpoint. Each configured agent gets a separate capability URL. */
 export class WriteBroker {
@@ -141,9 +163,10 @@ export class WriteBroker {
       if (rpc.method === "initialize") {
         result({ protocolVersion: "2025-03-26", capabilities: { tools: {} },
           serverInfo: { name: "agent-collab", version: "0.1.0" },
-          instructions: "Search room memory for handoffs. Always acquire_file_lock, read_locked_file, write_locked_file, then release_file_lock to publish. Direct edits never sync. Save concise handoffs." });
+          instructions: managed ? "Handoffs are automatic. Use create_files for new files. For edits acquire_file_lock with read=true, then write_locked_file with release=true. One tool at a time."
+            : "Search room memory for handoffs. Always acquire_file_lock, read_locked_file, write_locked_file, then release_file_lock to publish. Direct edits never sync. Save concise handoffs." });
       } else if (rpc.method === "tools/list") {
-        if (managed) { result({tools}); return; }
+        if (managed) { result({tools:managedTools}); return; }
         const remote = await fetch(this.memoryEndpoint, { method: "POST", redirect:"error", signal:AbortSignal.timeout(8000), headers: { "content-type": "application/json", accept:"application/json, text/event-stream" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
         if (!remote.ok) throw new Error("Room memory is unavailable.");
@@ -157,7 +180,10 @@ export class WriteBroker {
           reply(remote.status, await remote.json()); return;
         }
         try {
-          const value = await this.call(agent, name, rpc.params?.arguments ?? {}, managed?.signal ?? this.closing.signal);
+          const disconnected = new AbortController();
+          res.once("close",()=>{ if (!res.writableEnded) disconnected.abort(); });
+          const signal = managed ? AbortSignal.any([managed.signal,disconnected.signal]) : this.closing.signal;
+          const value = await this.call(agent, name, rpc.params?.arguments ?? {}, signal);
           result({ content: [{ type: "text", text: value }] });
         } catch (error) {
           result({ isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] });
@@ -255,22 +281,109 @@ export class WriteBroker {
     } finally { await this.drop(file, lease, uncertain); }
   }
 
+  private async readLease(file:string, lease:Lease, managed?:ManagedAgent) {
+    const current = await this.sync.read(file,true);
+    const latest = managed?.draft ? await managed.draft.locked(file,current) : current;
+    lease.base = latest.version;
+    if (managed) lease.source = latest.content;
+    return latest;
+  }
+
+  private async finish(file:string, lease:Lease, signal:AbortSignal, managed?:ManagedAgent):Promise<string> {
+    let uncertain = false;
+    try {
+      const content = lease.staged;
+      if (content !== undefined) {
+        signal.throwIfAborted();
+        if (managed && !await managed.approve(file,content)) throw new Error("The user declined this file change.");
+        signal.throwIfAborted();
+        if (managed?.draft) {
+          await this.locks.validate(lease.lock);
+          signal.throwIfAborted();
+          managed.draft.stage(file,snapshot(content));
+        } else {
+          managed?.activity("Syncing " + file + " · waiting for peer confirmation");
+          uncertain = true;
+          await this.sync.commit(lease.lock,lease.base!,content,signal);
+          uncertain = false;
+        }
+        await managed?.confirmed(file,content);
+      }
+      return managed?.draft ? "Released. Changes are in the isolated draft." : "Released. All staged edits were acknowledged.";
+    } finally { await this.drop(file,lease,uncertain); }
+  }
+
+  // Bundle the model request only. Never hold one path while waiting for the next.
+  private async createFiles(owner:string, managed:ManagedAgent, files:unknown, signal:AbortSignal) {
+    if (!Array.isArray(files) || !files.length || files.length>6) throw new Error("Supply 1–6 new text files.");
+    const seen = new Set<string>();
+    for (const item of files) {
+      if (!validPath(item?.path) || !this.sync.canSync(item.path) || typeof item.content !== "string")
+        throw new Error("Unsupported new file. Supply a shared relative path and text.");
+      const key = item.path.normalize().toLowerCase();
+      if (seen.has(key)) throw new Error("Duplicate file: "+item.path);
+      seen.add(key);
+      snapshot(item.content);
+    }
+    const saved:string[] = [];
+    for (const {path:file,content} of files) {
+      signal.throwIfAborted();
+      try {
+        managed.activity("Creating "+file+" · "+(saved.length+1)+"/"+files.length);
+        const lease = await this.acquire(owner,file,signal,()=>managed.activity("Queued behind another writer for "+file));
+        lease.busy = true;
+        try {
+          await this.locks.validate(lease.lock);
+          const latest = await this.readLease(file,lease,managed);
+          if (latest.content !== null) throw new Error("File already exists. Lock and read it before editing.");
+          lease.staged = content;
+        } catch (error) {
+          await this.drop(file,lease);
+          throw error;
+        }
+        await this.finish(file,lease,signal,managed);
+        saved.push(file);
+      } catch (error) {
+        throw new Error("Completed "+JSON.stringify(saved)+". Stopped at "+file+". "+(error instanceof Error ? error.message : "Creation failed."));
+      }
+    }
+    return JSON.stringify({[managed.draft?"drafted":"synced"]:saved});
+  }
+
   private async call(owner: string, name: string, args: Record<string,unknown>, signal: AbortSignal): Promise<string> {
-    const file = args.path;
-    if (!validPath(file)) throw new Error("Use a supported relative path.");
+    signal.throwIfAborted();
     const managed = this.managed.get(owner);
-    if (name === "acquire_file_lock") {
+    if (name === "acquire_file_lock" || (managed && name === "create_files")) {
       if (managed && (managed.acquiring || [...this.leases.values()].some(lease=>lease.owner === owner))) {
         throw new Error("Finish and release the current file before acquiring another file.");
       }
       if (managed) managed.acquiring = true;
       try {
+        if (managed && name === "create_files") return await this.createFiles(owner,managed,args.files,signal);
+        const file = args.path;
+        if (!validPath(file)) throw new Error("Use a supported relative path.");
+        managed?.activity("Requesting lock for "+file);
         const lease = await this.acquire(owner,file,signal,()=>managed?.activity("Queued behind another writer for " + file));
         if (managed) lease.expires = Infinity; // The task's abort signal ends this lease.
+        if (managed && args.read === true) {
+          lease.busy = true;
+          try {
+            await this.locks.validate(lease.lock);
+            const latest = await this.readLease(file,lease,managed);
+            signal.throwIfAborted();
+            managed.activity("Editing "+file+" · lock granted");
+            return JSON.stringify({path:file,lease:lease.token,content:latest.content});
+          } catch (error) {
+            await this.drop(file,lease);
+            throw error;
+          } finally { lease.busy = false; }
+        }
         managed?.activity("Granted " + file);
         return JSON.stringify({path:file, lease:lease.token});
       } finally { if (managed) managed.acquiring = false; }
     }
+    const file = args.path;
+    if (!validPath(file)) throw new Error("Use a supported relative path.");
     const lease = this.leases.get(file);
     if (!lease || lease.owner !== owner || lease.token !== args.lease || lease.busy ||
         lease.expires <= Date.now() || !this.locks.owns(lease.lock)) throw new Error("A current exclusive lease is required.");
@@ -280,37 +393,20 @@ export class WriteBroker {
       signal.throwIfAborted();
       if (!managed) lease.expires = Date.now()+LEASE_MS;
       if (name === "read_locked_file") {
-        const current = await this.sync.read(file,true);
-        const latest = managed?.draft ? await managed.draft.locked(file,current) : current;
-        lease.base = latest.version;
+        const latest = await this.readLease(file,lease,managed);
+        managed?.activity("Editing "+file+" · lock granted");
         return lease.staged === undefined ? latest.content ?? "" : lease.staged ?? "";
       }
       if (name === "write_locked_file") {
         if (!lease.base || (typeof args.content !== "string" && args.content !== null)) throw new Error("Read the locked file first and supply text.");
-        lease.staged = snapshot(args.content).content;
+        const source = lease.staged === undefined ? lease.source : lease.staged;
+        const content = args.find === undefined ? args.content : replaceOnce(source,args.find,args.content);
+        lease.staged = snapshot(content).content;
+        if (managed && args.release === true) return await this.finish(file,lease,signal,managed);
         return "Staged. Call release_file_lock to commit.";
       }
       if (name === "release_file_lock") {
-        try {
-          if (lease.staged !== undefined) {
-            if (managed && !await managed.approve(file,lease.staged)) {
-              await this.drop(file,lease);
-              throw new Error("The user declined this file change.");
-            }
-            signal.throwIfAborted();
-            if (managed?.draft) {
-              await this.locks.validate(lease.lock);
-              signal.throwIfAborted();
-              managed.draft.stage(file,snapshot(lease.staged));
-            } else await this.sync.commit(lease.lock,lease.base!,lease.staged,signal);
-            if (managed) await managed.confirmed(file,lease.staged);
-          }
-        } catch (error) {
-          await this.drop(file, lease, true);
-          throw error;
-        }
-        await this.drop(file, lease);
-        return managed?.draft ? "Released. Changes are in the isolated draft." : "Released. All staged edits were acknowledged.";
+        return await this.finish(file,lease,signal,managed);
       }
       throw new Error("Unknown tool.");
     } finally {

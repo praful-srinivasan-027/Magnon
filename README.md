@@ -44,6 +44,10 @@ This opens Alice and Bob in separate VS Code development profiles with a tempora
 
 Managed Codex, Claude Code and Gemini CLI adapters require macOS. Antigravity CLI is supported on macOS and has a Windows adapter with portable tests. A physical Windows run is still needed. Compatible VS Code language models can be used where available. Use a supported signed-in provider on each computer that runs agents. Account limits and possible provider charges apply.
 
+**Quick Codex** defaults to low reasoning effort when you select a Codex model that lists support for it. For harder tasks, turn off `agentCollab.quickCodex` in VS Code settings. Automatic uses the CLI default. Room chat shows the last reported activity, including lock waits, approvals and peer confirmation.
+
+Managed Codex can create up to six files per request. The broker locks each path separately and stops if a file already exists or you decline an edit. Earlier confirmed files stay saved. Existing files support targeted replacements against the latest locked copy.
+
 Room chat supports up to four files per turn. Attach PDF, DOCX and supported text files. PNG, JPEG and WebP images up to 5 MiB require Codex CLI. Codex gets the original document and extracted text when available. Other providers read text in sections of 16,000 characters. Scans may need OCR. Attachment names and agent responses are shared. Avoid confidential material.
 
 **External chat integrations** is an optional bridge for separately installed agents. These external processes retain ordinary OS access. Use managed Room chat for broker enforcement. Preview and installation tasks also run outside the agent sandbox. Inspect lifecycle scripts before approving them. With a lockfile installation runs `npm ci`, which replaces installed modules. Otherwise it uses `npm install --package-lock=false`. The extension does not provision the Node runtime.

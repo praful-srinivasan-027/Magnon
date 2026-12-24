@@ -73,7 +73,7 @@ export function agyResponse(transcript: string): string {
   return result.response.trim();
 }
 
-export type CodexModel = { id: string; name: string; priority: number };
+export type CodexModel = { id: string; name: string; priority: number; supportsLow:boolean };
 
 export function parseCodexModels(json: string): CodexModel[] {
   const catalog = JSON.parse(json) as { models?: unknown[] };
@@ -86,11 +86,20 @@ export function parseCodexModels(json: string): CodexModel[] {
         seen.has(m.slug)) return [];
     seen.add(m.slug);
     return [{id:m.slug, name:typeof m.display_name === "string" ? m.display_name : m.slug,
+      supportsLow:Array.isArray(m.supported_reasoning_levels) && m.supported_reasoning_levels.some(level=>level?.effort==="low"),
       priority:typeof m.priority === "number" ? m.priority : 999}];
   }).sort((a,b) => a.priority - b.priority);
 }
 
-export async function codexModels(executable: string): Promise<CodexModel[]> {
+let catalogCache:{exe:string;until:number;models:Promise<CodexModel[]>}|undefined;
+export function codexModels(executable:string):Promise<CodexModel[]> {
+  if (catalogCache?.exe===executable && Date.now()<catalogCache.until) return catalogCache.models;
+  const models = loadCatalog(executable);
+  catalogCache = {exe:executable,until:Date.now()+60000,models};
+  return models;
+}
+
+async function loadCatalog(executable: string): Promise<CodexModel[]> {
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(),"agent-models-"));
   try {
     const {stdout} = await promisify(execFile)(executable, ["debug","models","--bundled"], {

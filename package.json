@@ -90,6 +90,11 @@
     "configuration": {
       "title": "Agent Collaboration",
       "properties": {
+        "agentCollab.quickCodex": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use low reasoning effort for explicitly selected Codex models that support it. Disable to use the model's default effort for complex tasks. Automatic uses the CLI default."
+        },
         "agentCollab.peerName": {
           "type": "string",
           "default": "",

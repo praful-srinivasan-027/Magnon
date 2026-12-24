@@ -8,7 +8,8 @@ First open-source release candidate for the extension and group coordinator.
 - Review proposals, check file versions again at publication and see active locks and waiting agents in the sidebar.
 - Save explicit Git checkpoints and restore an entire project or selected files.
 - Compare conflicting local copies, back them up and retry synchronization.
-- Let managed Codex call the four local room tools without a second CLI prompt. VS Code still controls edit approval.
+- Let managed Codex use local room tools without a second CLI prompt. VS Code still controls edit approval.
+- Batch new files, combine lock and read, and accept targeted edits with immediate sync. Show the last actual activity during long runs and offer Quick Codex for supported models.
 - Start approved local npm previews. Read PDF and DOCX attachments in isolated worker threads.
 - Separate history and cached files by coordinator. Require secure transport for remote coordinators and promote queued writers when a member is removed.
 

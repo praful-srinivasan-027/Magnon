@@ -215,6 +215,16 @@ async function main(){
     assert.equal(await read(alice,"shared.ts"),"third");
     assert.equal((await tool("release_file_lock",lock)).isError,undefined);
     await wait(async()=> (await Promise.all(peers.map(peer=>read(peer,"shared.ts")))).every(value=>value==="brokered"),"brokered edit");
+    const batch=[{path:"src/a.ts",content:"first"},{path:"src/b.ts",content:"second"}];
+    assert.equal((await tool("create_files",{files:batch})).isError,undefined);
+    await wait(async()=> (await Promise.all(peers.map(peer=>read(peer,"src/b.ts")))).every(value=>value==="second"),"batch sync");
+    assert.equal((await tool("create_files",{files:[{path:"src/b.ts",content:"bad"}]})).isError,true);
+    const opened=JSON.parse((await tool("acquire_file_lock",{path:"src/b.ts",read:true})).content[0].text);
+    assert.equal(opened.content,"second");
+    const change={path:opened.path,lease:opened.lease,release:true,content:"2"};
+    assert.equal((await tool("write_locked_file",{...change,find:"absent"})).isError,true);
+    assert.equal((await tool("write_locked_file",{...change,find:"second"})).isError,undefined);
+    await wait(async()=> (await Promise.all(peers.map(peer=>read(peer,"src/b.ts")))).every(value=>value==="2"),"targeted change sync");
   } finally { await edits.close(); }
 
   let finalMember;

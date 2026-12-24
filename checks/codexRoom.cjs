@@ -15,7 +15,6 @@ const original = Module._load;
 Module._load = function(id,...args){return id==="vscode" ? {workspace:{workspaceFolders:[{}],isTrusted:true}} : original.call(this,id,...args);};
 const {WriteBroker} = require("../dist/writeBroker");
 Module._load = original;
-const tools = ["acquire_file_lock","read_locked_file","write_locked_file","release_file_lock"];
 
 async function main() {
   const cli = await installedCLI("codex");
@@ -23,51 +22,63 @@ async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),"collab-cli-check-"));
   const files = new Map(), held = new Set(), approvals = [];
   const sync = {
-    groupRoom:true, list:()=>[...files.keys()],canSync:()=>true,read:async file=>snapshot(files.get(file)??null),
+    groupRoom:true, list:()=>[...files.keys()],canSync:()=>true,read:async (file,locked)=>{
+      assert(locked && [...held].some(lock=>lock.path===file));
+      return snapshot(files.get(file)??null);
+    },
     async commit(lock,base,content) {
-      assert(held.has(lock));assert.equal(base,"missing");files.set(lock.path,content);
+      assert(held.has(lock));assert.equal(base,snapshot(files.get(lock.path)??null).version);files.set(lock.path,content);
     }
   };
   const locks = {
-    async acquire(path){const lock={path};held.add(lock);return lock},
+    async acquire(path){assert.equal(held.size,0);const lock={path};held.add(lock);return lock},
     owns:lock=>held.has(lock),validate:async lock=>assert(held.has(lock)),
     abandon:lock=>held.delete(lock),release:async lock=>held.delete(lock)
   };
   const broker = new WriteBroker(locks,sync,"");
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(40000)]);
-  let step=0, lease, failure;
-  const paths=["src/app.ts","src/declined.ts"], content="export const app = true;\n";
+  let step=0, lease, failure, catalog;
+  const batch=Array.from({length:6},(_,i)=>({path:"src/file"+i+".ts",content:"export const n = "+i+";\n"}));
+  const file=batch[0].path;
+  const calls=[
+    ["create_files",()=>({files:batch}),/synced/],
+    ["create_files",()=>({files:[{path:file,content:"overwrite"}]}),/already exists/],
+    ["acquire_file_lock",()=>({path:file,read:true}),/export const n = 0/],
+    ["write_locked_file",()=>({path:file,lease,find:"n = 0",content:"n = 7",release:true}),/acknowledged/],
+    ["create_files",()=>({files:[{path:"declined.ts",content:"decline"},{path:"skipped.ts",content:"later"}]}),/user declined/]
+  ];
   const provider = http.createServer(async(req,res)=>{
     try {
       if (!req.url.endsWith("/responses")) {res.writeHead(404);res.end();return;}
       const data=[];
       for await (const part of req) data.push(part);
       const body=JSON.parse(Buffer.concat(data));
+      if (body.tools) catalog=body.tools;
+      assert.equal(body.reasoning?.effort,"low");
       const result=body.input.filter(entry=>entry.type==="function_call_output").at(-1);
       if (step) {
         const output=JSON.stringify(result?.output);
-        const previous=tools[(step-1)%tools.length];
+        const [previous,,expected]=calls[step-1];
+        assert.match(output,expected);
         if (/interactive approval is unavailable/i.test(output)) throw Error("Interactive approval is unavailable for "+previous);
         if (previous==="acquire_file_lock") {
           lease=output?.match(/[0-9a-f]{48}/)?.[0];
           assert(lease,"No lease returned");
-        } else if (previous==="release_file_lock") {
-          assert.match(output,step===tools.length?/acknowledged/:/user declined/);
+        } else {
           assert.equal(held.size,0);
           lease=undefined;
         }
       }
-      const file=paths[Math.floor(step/tools.length)];
-      const tool=tools[step%tools.length];
       let item;
-      if (file) {
-        const entry=body.tools.find(t=>t.name?.endsWith(tool)) ||
-          body.tools.find(t=>t.type==="namespace" && t.tools.some(sub=>sub.name===tool));
-        if (!entry) throw Error("Missing tool "+tool+" from "+JSON.stringify(body.tools.map(t=>t.name||t.type)));
-        const args={path:file,...(lease?{lease}:{}),...(tool==="write_locked_file"?{content}:{})};
+      if (calls[step]) {
+        const [tool,args]=calls[step];
+        assert(catalog,"No tools at step "+step+" ("+Object.keys(body).join(", ")+")");
+        const entry=catalog.find(t=>t.name?.endsWith(tool)) ||
+          catalog.find(t=>t.type==="namespace" && t.tools.some(sub=>sub.name===tool));
+        if (!entry) throw Error("Missing tool "+tool+" from "+JSON.stringify(catalog.map(t=>t.name||t.type)));
         item={type:"function_call",name:entry.type==="namespace"?tool:entry.name,
-          ...(entry.type==="namespace"?{namespace:entry.name}:{}),call_id:"call_"+step,arguments:JSON.stringify(args)};
+          ...(entry.type==="namespace"?{namespace:entry.name}:{}),call_id:"call_"+step,arguments:JSON.stringify(args())};
       } else {
         item={type:"message",id:"msg_final",role:"assistant",content:[{type:"output_text",text:"Complete."}]};
       }
@@ -93,15 +104,15 @@ async function main() {
     await fs.symlink(cli,path.join(root,"codex"));
     await fs.writeFile(exe,'#!/bin/sh\nexec "${0%/*}/codex" "$@" '+overrides.map(value=>"-c '"+value+"'").join(" ")+"\n",{mode:0o700});
     process.env.CODEX_HOME=root;
-    await runNativeCodex(exe,sync,"Create two test files.",[],"",[],"gpt-5.4",signal,()=>{},mirror=>
+    await runNativeCodex(exe,sync,"Create and update test files.",[],"",[],"gpt-5.4",signal,()=>{},mirror=>
       broker.beginManaged(randomUUID(),{
-        activity(){},approve:async p=>{approvals.push(p);return p===paths[0]},confirmed:mirror
-      },signal));
-    assert.equal(step,paths.length*tools.length+1);
-    assert.deepEqual(approvals,paths);
-    assert.deepEqual([...files],[[paths[0],content]]);
+        activity(){},approve:async p=>{approvals.push(p);return p!=="declined.ts"},confirmed:mirror
+      },signal),false,true);
+    assert.equal(step,calls.length+1);
+    assert.deepEqual(approvals,[...batch.map(f=>f.path),file,"declined.ts"]);
+    assert.deepEqual([...files],batch.map((f,i)=>[f.path,i?f.content:"export const n = 7;\n"]));
     assert.equal(held.size,0);
-    console.log("PASS: installed Codex CLI used all four room tools, committed only the approved file and released both locks.");
+    console.log("PASS: six creates in one CLI tool call, targeted edit in two calls, low effort, collision and decline protection, all locks released.");
   } catch(error){throw failure??error}
   finally {
     if (oldHome===undefined) delete process.env.CODEX_HOME;else process.env.CODEX_HOME=oldHome;
