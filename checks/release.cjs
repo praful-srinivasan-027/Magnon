@@ -6,6 +6,7 @@ const {parseServerUrl,roomStorageId} = require("../dist/coordinator");
 const {snapshot,validPath} = require("../dist/syncFiles");
 const {updateTasks} = require("../dist/projectState");
 const {extractPdf} = require("../dist/attachments");
+const {codexRoomArgs} = require("../dist/nativeCodex");
 const pkg = require("../package.json");
 const lock = require("../package-lock.json");
 
@@ -13,6 +14,14 @@ async function main() {
   assert.equal(pkg.version,lock.version);
   assert.equal(pkg.version,lock.packages[""].version);
   assert.equal(pkg.license,"MIT");
+  const broker="http://127.0.0.1:12345/mcp/"+randomBytes(32).toString("hex")+"?room_id=";
+  const args=codexRoomArgs(broker);
+  const tools=["acquire_file_lock","read_locked_file","write_locked_file","release_file_lock"];
+  assert.ok(args.includes("mcp_servers.agent_collab.enabled_tools="+JSON.stringify(tools)));
+  assert.deepEqual(args.filter(arg=>arg.includes("approval_mode")),tools.map(tool=>
+    `mcp_servers.agent_collab.tools.${tool}.approval_mode="approve"`));
+  assert.throws(()=>codexRoomArgs(broker.replace("127.0.0.1","remote.example")));
+  assert.throws(()=>codexRoomArgs(broker+"external"));
   assert.equal(pkg.contributes.configuration.properties["agentCollab.signalingUrl"].default,DEFAULT_SIGNAL_SERVER);
   assert.ok(fs.existsSync(pkg.main));
   const id=randomUUID(),secret=randomBytes(32).toString("base64url");

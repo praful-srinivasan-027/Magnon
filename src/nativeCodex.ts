@@ -12,6 +12,23 @@ type RoomEdits = (mirror:(file:string, content:string|null)=>Promise<void>)=>{ur
 
 type NativeResult = { changes:{path:string; content:string|null}[]; summary:string; bases:Map<string,Snapshot> };
 
+// Noninteractive Codex cannot prompt. Only these tools on the per-run broker
+// may run automatically. The broker still checks ownership and edit approval.
+const roomTools = ["acquire_file_lock","read_locked_file","write_locked_file","release_file_lock"] as const;
+
+export function codexRoomArgs(url:string):string[] {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[a-f0-9]{64}\?room_id=$/.test(url)) {
+    throw new Error("Managed Codex requires a local room broker.");
+  }
+  return [
+    "-c","mcp_servers.agent_collab.url="+JSON.stringify(url),
+    "-c","mcp_servers.agent_collab.required=true",
+    "-c","mcp_servers.agent_collab.tool_timeout_sec=140",
+    "-c","mcp_servers.agent_collab.enabled_tools="+JSON.stringify(roomTools),
+    ...roomTools.flatMap(tool=>["-c",`mcp_servers.agent_collab.tools.${tool}.approval_mode="approve"`])
+  ];
+}
+
 // Codex runs in a disposable checkout. Only validated text changes can leave it.
 export async function runNativeCodex(executable:string, sync:FileView, task:string,
   history:{task:string;reply:string}[], handoffs:string, attachments:Attachment[],
@@ -91,8 +108,7 @@ export async function runNativeCodex(executable:string, sync:FileView, task:stri
     const summary = await new Promise<string>((resolve,reject)=>{
       const args = ["--ask-for-approval","never","exec","--json","--ephemeral","--skip-git-repo-check",
         "--ignore-user-config","--ignore-rules","--sandbox",editor ? "read-only" : "workspace-write",
-        ...(editor ? ["-c","mcp_servers.agent_collab.url="+JSON.stringify(editor.url),
-          "-c","mcp_servers.agent_collab.required=true","-c","mcp_servers.agent_collab.tool_timeout_sec=140"] : []),
+        ...(editor ? codexRoomArgs(editor.url) : []),
         ...(model ? ["--model",model] : []),...imageArgs,"-"];
       const child = spawn(executable,args,{cwd:project,env:{HOME:os.homedir(),TMPDIR:scratch,
         PATH:"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",LANG:"en_US.UTF-8",
