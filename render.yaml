@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: agent-collab-signaling
+    runtime: docker
+    rootDir: signaling
+    plan: free
+    region: singapore
+    numInstances: 1
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: ROOM_MEMORY_DB
+        value: /var/lib/agent-collab/room-memory.sqlite3

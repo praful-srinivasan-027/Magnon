@@ -1,0 +1,217 @@
+{
+  "name": "agent-collab-vscode",
+  "displayName": "Agent Collaboration",
+  "description": "Collaborate in VS Code with shared project rooms, managed coding agents, file locks and reviewable drafts.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.106.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentCollab.showSession",
+        "title": "Agent Collaboration: Open Control Panel"
+      },
+      {
+        "command": "agentCollab.runManaged",
+        "title": "Agent Collaboration: Run Managed Agent"
+      },
+      {
+        "command": "agentCollab.selectAgents",
+        "title": "Agent Collaboration: Choose Coding Agents"
+      },
+      {
+        "command": "agentCollab.setupAgent",
+        "title": "Agent Collaboration: Set Up a Coding Agent"
+      },
+      {
+        "command": "agentCollab.hostSession",
+        "title": "Agent Collaboration: Host Session"
+      },
+      {
+        "command": "agentCollab.joinSession",
+        "title": "Agent Collaboration: Join Session"
+      },
+      {
+        "command": "agentCollab.disconnect",
+        "title": "Agent Collaboration: Disconnect"
+      },
+      {
+        "command": "agentCollab.showLocks",
+        "title": "Agent Collaboration: Show File Locks"
+      },
+      {
+        "command": "agentCollab.customRun",
+        "title": "Agent Collaboration: Run with a Specific Model"
+      },
+      {
+        "command": "agentCollab.newTask",
+        "title": "Agent Collaboration: New Team Task",
+        "icon": "$(add)"
+      },
+      {
+        "command": "agentCollab.runTeam",
+        "title": "Agent Collaboration: Run Team Tasks in Parallel"
+      },
+      {
+        "command": "agentCollab.preview",
+        "title": "Agent Collaboration: Run Preview"
+      },
+      {
+        "command": "agentCollab.saveCheckpoint",
+        "title": "Agent Collaboration: Save Project Checkpoint"
+      },
+      {
+        "command": "agentCollab.restoreFiles",
+        "title": "Agent Collaboration: Restore Selected Files"
+      },
+      {
+        "command": "agentCollab.resumeProject",
+        "title": "Agent Collaboration: Resume Project from Git"
+      },
+      {
+        "command": "agentCollab.retrySync",
+        "title": "Agent Collaboration: Retry Workspace Sync"
+      },
+      {
+        "command": "agentCollab.refreshProject",
+        "title": "Agent Collaboration: Refresh Project",
+        "icon": "$(refresh)"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Collaboration",
+      "properties": {
+        "agentCollab.peerName": {
+          "type": "string",
+          "default": "",
+          "description": "Display name announced to the other collaborator. Defaults to this machine's hostname."
+        },
+        "agentCollab.signalingUrl": {
+          "type": "string",
+          "default": "wss://agent-collab-signaling.agent-collab-vscode.workers.dev",
+          "description": "Use wss:// for remote coordinators or ws://127.0.0.1:8787 for a local group Worker."
+        },
+        "agentCollab.iceServers": {
+          "type": "array",
+          "default": [
+            {
+              "urls": "stun:stun.cloudflare.com:3478"
+            }
+          ],
+          "description": "WebRTC STUN/TURN servers. TURN is needed for networks that prevent direct peer connections.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "urls": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "username": {
+                "type": "string"
+              },
+              "credential": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "urls"
+            ]
+          }
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentCollabRoom",
+          "title": "Agent Collaboration",
+          "icon": "media/room.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentCollabRoom": [
+        {
+          "type": "webview",
+          "id": "agentCollab.chat",
+          "name": "Room chat"
+        },
+        {
+          "id": "agentCollab.project",
+          "name": "Project"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "agentCollab.refreshProject",
+          "when": "view == agentCollab.project",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "worker:typecheck": "npm run worker:types && tsc -p signaling-worker/tsconfig.json",
+    "worker:types": "wrangler types --config signaling-worker/wrangler.toml",
+    "worker:dev": "wrangler dev --config signaling-worker/wrangler.toml",
+    "worker:deploy": "wrangler deploy --config signaling-worker/wrangler.toml",
+    "project:demo": "npm run compile && node scripts/project-demo.cjs",
+    "check:project": "npm run compile && npm run worker:typecheck && node checks/checkpoints.cjs && node checks/sidebar.cjs && node checks/sharedChat.cjs",
+    "test": "npm run check:project && node checks/windows.cjs && node checks/progress.cjs && node checks/join.cjs && node checks/release.cjs",
+    "test:integration": "node scripts/test-rooms.cjs",
+    "package": "npm run compile && python3 scripts/package.py && node scripts/verify-package.cjs",
+    "worker:dry-run": "wrangler deploy --config signaling-worker/wrangler.toml --dry-run"
+  },
+  "dependencies": {
+    "mammoth": "^1.13.1",
+    "unpdf": "3.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.2",
+    "wrangler": "^4.170.0",
+    "ws": "^8.23.0"
+  },
+  "overrides": {
+    "ws": "$ws"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "license": "MIT",
+  "private": true,
+  "keywords": [
+    "collaboration",
+    "webrtc",
+    "coding agents",
+    "pair programming"
+  ]
+}

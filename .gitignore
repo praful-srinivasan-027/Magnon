@@ -1,0 +1,39 @@
+# Local dependencies and outputs
+node_modules/
+dist/
+out/
+coverage/
+*.tsbuildinfo
+*.vsix
+*.vsix.zip
+*.sha256
+*.tgz
+*.log
+worker-configuration.d.ts
+
+# Machine state, virtual environments and credentials
+.DS_Store
+Thumbs.db
+.wrangler/
+.agent-collab/
+.dev.vars*
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.p12
+*.key
+*.sqlite*
+*.db
+.venv/
+__pycache__/
+*.py[cod]
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# Local documents and planning notes
+/*.pdf
+/*.docx
+/PRODUCTION_PLAN.md
